@@ -11,6 +11,9 @@ Thứ tự:
   PHASE 3: file bên ngoài (stub, managed prefs, db)
            mặc định chỉ LIỆT KÊ; --clean-external mới xoá
 
+ACTION: luôn in các thay đổi thực tế.
+TRACE:  --trace in chi tiết grant/read/write/list.
+
 Không backup. Chỉ dùng trên thiết bị bạn sở hữu hợp pháp.
 """
 
@@ -23,8 +26,6 @@ FLAGS = [("std", 0x0000008000000000), ("legacy", 0x0000008100000000)]
 
 DEFAULT_PLIST = "/private/var/mobile/Library/ConfigurationProfiles/CloudConfigurationDetails.plist"
 
-# ---- Whitelist strict cho CloudConfigurationDetails.plist ----
-# Chỉ giữ đúng các key này, xoá tất cả key khác.
 KEEP_CC = {
     "AutoAdvanceSetup": True,
     "AwaitDeviceConfigured": False,
@@ -41,7 +42,6 @@ KEEP_CC = {
 UNREMOVABLE_KEY = "IsMDMUnremovable"
 CLOUD_KEY = "CloudConfiguration"
 
-# ---- Phase 3: file bên ngoài ----
 EXTERNAL_DIRS = [
     "/private/var/mobile/Library/ConfigurationProfiles",
     "/private/var/mobile/Library/Managed Preferences",
@@ -53,9 +53,17 @@ EXTERNAL_DIRS = [
 ]
 STUB_SUFFIXES = (".stub",)
 
+TRACE = False
+
+def trace(msg):
+    if TRACE:
+        print(f"[TRACE] {msg}", flush=True)
+
+def action(msg):
+    print(f"[ACTION] {msg}", flush=True)
+
 _cm = _xpc = _sb = None
 
-# ---------------- sandbox ----------------
 def _load():
     global _cm, _xpc, _sb
     if _cm is not None:
@@ -99,17 +107,20 @@ def _cleanup():
         pass
 
 def grant(path):
+    trace(f"grant start: {path}")
     _load()
     path = os.path.abspath(path)
     if path.startswith("/var/"):
         path = "/private" + path
     if not os.path.isdir(APPNAME):
+        trace(f"APPNAME not dir: {APPNAME}")
         return None
     for _name, fl in FLAGS:
         try:
             _cleanup()
             os.symlink(path, CACHES)
-        except OSError:
+        except OSError as e:
+            trace(f"symlink fail: {e}")
             continue
         q = _cm.container_query_create()
         if q:
@@ -125,8 +136,10 @@ def grant(path):
                 h = _sb.sandbox_extension_consume(tok)
                 _cleanup()
                 if h >= 0:
+                    trace(f"grant OK: {path} h={h}")
                     return h
         _cleanup()
+    trace(f"grant FAIL: {path}")
     return None
 
 def release(h):
@@ -134,17 +147,21 @@ def release(h):
         _sb.sandbox_extension_release(h)
 
 def read_bytes(path):
+    trace(f"read_bytes: {path}")
     parent = os.path.dirname(os.path.abspath(path))
     h = grant(parent)
     if h is None:
         raise PermissionError(f"cannot grant sandbox for {parent}")
     try:
         with open(path, "rb") as f:
-            return f.read()
+            data = f.read()
+        trace(f"read_bytes OK: {path} -> {len(data)} bytes")
+        return data
     finally:
         release(h)
 
 def atomic_write_bytes(path, data):
+    trace(f"atomic_write: {path} ({len(data)} bytes)")
     parent = os.path.dirname(os.path.abspath(path))
     h = grant(parent)
     if h is None:
@@ -160,6 +177,7 @@ def atomic_write_bytes(path, data):
             except OSError:
                 pass
         os.replace(tmp, path)
+        trace(f"atomic_write OK: {path}")
         return len(data)
     finally:
         try:
@@ -173,16 +191,20 @@ def write_bytes(path, data):
     return atomic_write_bytes(path, data)
 
 def path_exists(path):
+    trace(f"path_exists: {path}")
     parent = os.path.dirname(os.path.abspath(path))
     h = grant(parent)
     if h is None:
         return False
     try:
-        return os.path.exists(path)
+        ok = os.path.exists(path)
+        trace(f"path_exists {path} -> {ok}")
+        return ok
     finally:
         release(h)
 
 def list_dir(path):
+    trace(f"list_dir: {path}")
     h = grant(path)
     if h is None:
         raise PermissionError(f"cannot grant sandbox for {path}")
@@ -201,11 +223,13 @@ def list_dir(path):
                 out.append((name, kind, st.st_size))
             except OSError:
                 out.append((name, "?", 0))
+        trace(f"list_dir OK: {path} -> {len(out)} items")
         return out
     finally:
         release(h)
 
 def remove_file(path):
+    trace(f"remove_file: {path}")
     parent = os.path.dirname(os.path.abspath(path))
     h = grant(parent)
     if h is None:
@@ -215,10 +239,10 @@ def remove_file(path):
             shutil.rmtree(path)
         else:
             os.unlink(path)
+        trace(f"remove_file OK: {path}")
     finally:
         release(h)
 
-# ---------------- plist helpers ----------------
 def detect_fmt(raw):
     return plistlib.FMT_BINARY if raw.startswith(b"bplist00") else plistlib.FMT_XML
 
@@ -236,23 +260,22 @@ def collect_key(obj, key, path="", out=None):
             collect_key(it, key, f"{path}[{i}]", out)
     return out
 
-def force_false(obj, key, changed):
+def force_false_paths(obj, key, found, path=""):
     if isinstance(obj, dict):
-        if key in obj and obj[key] is not False:
-            obj[key] = False
-            changed.add(key)
-        for v in obj.values():
-            force_false(v, key, changed)
+        for k, v in obj.items():
+            p = f"{path}.{k}" if path else k
+            if k == key:
+                if v is not False:
+                    found.append((p, v))
+                    obj[k] = False
+            else:
+                force_false_paths(v, key, found, p)
     elif isinstance(obj, list):
-        for it in obj:
-            force_false(it, key, changed)
-    return obj
+        for i, it in enumerate(obj):
+            force_false_paths(it, key, found, f"{path}[{i}]")
+    return found
 
 def find_target_dicts(root):
-    """Tìm dict cần whitelist strict:
-       - nếu có CloudConfiguration là dict chứa key → ưu tiên nó
-       - nếu root trực tiếp chứa key → nhận root
-    """
     targets = []
     if not isinstance(root, dict):
         return targets
@@ -264,7 +287,6 @@ def find_target_dicts(root):
     return targets
 
 def whitelist_dict(d, keep_map):
-    """Xoá hết key không nằm trong keep_map; đặt giá trị đúng cho các key keep_map."""
     removed = []
     added = []
     changed = []
@@ -300,7 +322,6 @@ def verify_unremovable(root):
     }
 
 def verify_whitelist(root):
-    """Verify rằng target dict chỉ còn đúng KEEP_CC với giá trị đúng."""
     reasons = []
     targets = find_target_dicts(root)
     if not targets:
@@ -322,44 +343,52 @@ def verify_whitelist(root):
         })
     return (not reasons), {"reasons": reasons, "targets": reports}
 
-# ---------------- phases ----------------
 def phase1_set_unremovable(path, raw, root, dry_run=False):
     print("\n" + "=" * 60)
     print("[PHASE 1] Đặt IsMDMUnremovable = False và LƯU NGAY")
     print("=" * 60)
+    action(f"PHASE 1 bắt đầu: {path}")
     before = collect_key(root, UNREMOVABLE_KEY)
     print(f"[*] {UNREMOVABLE_KEY} trước: {len(before)} vị trí")
     for p, v in before:
         print(f"      {p} = {v!r}")
 
-    changed = set()
-    force_false(root, UNREMOVABLE_KEY, changed)
+    changed_paths = []
+    force_false_paths(root, UNREMOVABLE_KEY, changed_paths)
+    any_change = False
+    for p, old in changed_paths:
+        action(f"Set {UNREMOVABLE_KEY}=False tại {p} (cũ={old!r})")
+        any_change = True
+
     cc = root.get(CLOUD_KEY)
     cc_created = False
-    if isinstance(cc, dict):
-        if cc.get(UNREMOVABLE_KEY) is not False:
-            cc[UNREMOVABLE_KEY] = False
-            changed.add(f"{CLOUD_KEY}.{UNREMOVABLE_KEY}")
-    else:
+    if not isinstance(cc, dict):
         root[CLOUD_KEY] = {UNREMOVABLE_KEY: False}
         cc_created = True
-        changed.add(f"created {CLOUD_KEY}")
+        any_change = True
+        action(f"Tạo {CLOUD_KEY} với {UNREMOVABLE_KEY}=False")
+    else:
+        if UNREMOVABLE_KEY not in cc:
+            cc[UNREMOVABLE_KEY] = False
+            any_change = True
+            action(f"Thêm {CLOUD_KEY}.{UNREMOVABLE_KEY}=False")
 
-    if not changed:
-        print("[*] Phase 1: không có gì thay đổi (đã đúng sẵn).")
+    if not any_change:
+        action("Phase 1: không có thay đổi (đã đúng sẵn)")
+
     wrote = 0
     root_after = root
     raw_after = raw
-    if changed and not dry_run:
+    if any_change and not dry_run:
         out = plistlib.dumps(root, fmt=detect_fmt(raw))
+        action(f"Ghi Phase 1: {len(out)} bytes → {path}")
         wrote = write_bytes(path, out)
-        print(f"[+] Đã LƯU Phase 1: {wrote} bytes → {path}")
         raw_after = read_bytes(path)
         root_after = plistlib.loads(raw_after)
-        print(f"[+] Đọc lại: {len(raw_after)} bytes, parse OK")
-    elif changed and dry_run:
+        action(f"Đọc lại Phase 1: {len(raw_after)} bytes, parse OK")
+    elif any_change and dry_run:
         out = plistlib.dumps(root, fmt=detect_fmt(raw))
-        print(f"[DRY-RUN] Phase 1 sẽ ghi {len(out)} bytes")
+        action(f"DRY-RUN Phase 1: sẽ ghi {len(out)} bytes")
 
     ok_un, info_un = verify_unremovable(root_after)
     print(f"[*] {UNREMOVABLE_KEY} sau: {len(info_un['positions'])} vị trí")
@@ -372,8 +401,8 @@ def phase1_set_unremovable(path, raw, root, dry_run=False):
         print(f"[PHASE 1 FAILED] {info_un['reasons']}")
         st = "FAILED"
     return {
-        "status": st, "changed": sorted(changed), "wrote": wrote,
-        "cc_created": cc_created, "verify": info_un,
+        "status": st, "changed": [p for p, _ in changed_paths],
+        "wrote": wrote, "cc_created": cc_created, "verify": info_un,
         "root_after": root_after, "raw_after": raw_after,
     }
 
@@ -381,14 +410,14 @@ def phase2_whitelist(path, root, raw_current, dry_run=False):
     print("\n" + "=" * 60)
     print("[PHASE 2] WHITELIST STRICT CloudConfigurationDetails.plist")
     print("=" * 60)
+    action(f"PHASE 2 bắt đầu: {path}")
     print("[*] Key được giữ + giá trị cố định:")
     for k, v in KEEP_CC.items():
         print(f"      {k} = {v!r}")
 
     targets = find_target_dicts(root)
     if not targets:
-        print("[!] Không tìm thấy dict target (không có key nào trong KEEP_CC).")
-        print("    Có thể file này không phải CloudConfigurationDetails.plist đúng.")
+        print("[!] Không tìm thấy dict target.")
         return {"status": "FAILED", "reason": "no_target", "verify": None}
 
     print(f"\n[*] Tìm thấy {len(targets)} dict target:")
@@ -402,29 +431,30 @@ def phase2_whitelist(path, root, raw_current, dry_run=False):
         total_removed[label] = removed
         total_added[label] = added
         total_changed[label] = changed
-        print(f"      [x] xóa {len(removed)} key không nằm trong whitelist:")
-        for k in removed[:30]:
-            print(f"            - {k}")
-        if len(removed) > 30:
-            print(f"            ... và {len(removed) - 30} key khác")
+
+        action(f"Whitelist {label}: xoá {len(removed)} key")
+        for k in removed:
+            action(f"  xoá key {label}.{k}")
         if added:
-            print(f"      [+] tạo key thiếu: {added}")
+            action(f"Whitelist {label}: thêm {len(added)} key")
+            for k in added:
+                action(f"  thêm key {label}.{k} = {KEEP_CC[k]!r}")
         if changed:
-            print(f"      [~] sửa giá trị: ")
+            action(f"Whitelist {label}: sửa {len(changed)} giá trị")
             for k, old, new in changed:
-                print(f"            {k}: {old!r} → {new!r}")
+                action(f"  sửa {label}.{k}: {old!r} → {new!r}")
 
     wrote = 0
     root_after = root
     if not dry_run:
         out = plistlib.dumps(root, fmt=detect_fmt(raw_current))
+        action(f"Ghi Phase 2: {len(out)} bytes → {path}")
         wrote = write_bytes(path, out)
-        print(f"\n[+] Đã LƯU Phase 2: {wrote} bytes → {path}")
         raw2 = read_bytes(path)
         root_after = plistlib.loads(raw2)
-        print(f"[+] Đọc lại verify: {len(raw2)} bytes")
+        action(f"Đọc lại Phase 2: {len(raw2)} bytes")
     else:
-        print("\n[DRY-RUN] Phase 2 không ghi")
+        action("DRY-RUN Phase 2: không ghi")
 
     ok_wl, info_wl = verify_whitelist(root_after)
     ok_un, info_un = verify_unremovable(root_after)
@@ -455,10 +485,11 @@ def phase3_external(dry_run=False, clean=False):
     print("\n" + "=" * 60)
     print("[PHASE 3] FILE BÊN NGOÀI")
     print("=" * 60)
+    action(f"PHASE 3 bắt đầu: clean={clean} dry_run={dry_run}")
     if not clean:
         print("[*] Chế độ LIỆT KÊ (chưa xoá gì). Thêm --clean-external để xoá.")
     else:
-        print("[*] Chế độ CLEAN — sẽ xoá file .stub và file dưới Store/ (không phải CloudConfigurationDetails.plist).")
+        print("[*] Chế độ CLEAN — sẽ xoá .stub và file dưới Store/ (trừ CloudConfigurationDetails.plist).")
     if dry_run:
         print("[*] DRY-RUN: không ghi/xoá gì.")
 
@@ -468,6 +499,7 @@ def phase3_external(dry_run=False, clean=False):
 
     for base in EXTERNAL_DIRS:
         print(f"\n=== {base} ===")
+        trace(f"check external dir: {base}")
         if not path_exists(base):
             print("  [!] không tồn tại hoặc không grant được")
             summary["listed"][base] = None
@@ -508,9 +540,10 @@ def phase3_external(dry_run=False, clean=False):
 
     for p in stub_targets + store_candidates:
         if dry_run:
-            print(f"  [DRY-RUN] sẽ xoá: {p}")
+            action(f"DRY-RUN: sẽ xoá {p}")
             continue
         try:
+            action(f"Xoá {p}")
             remove_file(p)
             print(f"  [+] đã xoá: {p}")
             summary["deleted"].append(p)
@@ -519,13 +552,13 @@ def phase3_external(dry_run=False, clean=False):
             summary["errors"].append(f"{p}: {e}")
     return summary
 
-# ---------------- runner ----------------
 def process(path, dry_run=False, verify_only=False,
             phase1_only=False, phase2_only=False, plan_only=False,
             skip_external=False, clean_external=False):
     print(f"\n{'#' * 60}")
     print(f"[*] FILE: {path}")
     print(f"{'#' * 60}")
+    action(f"Bắt đầu xử lý file: {path}")
 
     if not path_exists(path):
         print(f"[!] Không tồn tại/không truy cập: {path}")
@@ -612,11 +645,18 @@ def main():
                     help="bỏ qua Phase 3 (file bên ngoài)")
     ap.add_argument("--clean-external", action="store_true",
                     help="Phase 3: thực sự xoá .stub + file Store/")
+    ap.add_argument("--trace", action="store_true",
+                    help="in chi tiết grant/read/write/list")
     args = ap.parse_args()
+
+    global TRACE
+    TRACE = args.trace
 
     paths = args.path or [DEFAULT_PLIST]
     if args.dry_run:
         print("[*] DRY-RUN toàn bộ.")
+    if TRACE:
+        print("[*] TRACE bật.")
 
     results = []
     for p in paths:
