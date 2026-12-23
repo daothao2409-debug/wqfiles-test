@@ -1,48 +1,116 @@
 #!/usr/bin/env python3
-# wqrun.py v17 — worse_query runner + task executor (JSON/text từ URL hoặc file)
-import os, sys, ctypes, shutil, stat, argparse, urllib.request, json, base64
+# -*- coding: utf-8 -*-
+"""
+mdm_fix.py — nghiên cứu MDM trên thiết bị của bạn.
+
+Thứ tự:
+  PHASE 1: IsMDMUnremovable = False -> LƯU NGAY -> verify
+  PHASE 2: WHITELIST STRICT CloudConfigurationDetails.plist
+           chỉ giữ 11 key + giá trị cố định, xoá hết còn lại
+           -> LƯU LẦN 2 -> verify
+  PHASE 3: file bên ngoài (stub, managed prefs, db)
+           mặc định chỉ LIỆT KÊ; --clean-external mới xoá
+
+Không backup. Chỉ dùng trên thiết bị bạn sở hữu hợp pháp.
+"""
+
+import os, sys, ctypes, shutil, plistlib, argparse
 
 GROUP_ID = "group.AsheKube.a-Shell"
-APPGROUP = "/private/var/mobile/Containers/Shared/AppGroup/92AF9389-16DE-4834-9D32-9B32AB0F8639"
-CACHES = f"{APPGROUP}/Library/Caches"
+APPNAME = "/private/var/mobile/Containers/Shared/AppGroup/92AF9389-16DE-4834-9D32-9B32AB0F8639"
+CACHES = f"{APPNAME}/Library/Caches"
 FLAGS = [("std", 0x0000008000000000), ("legacy", 0x0000008100000000)]
+
+DEFAULT_PLIST = "/private/var/mobile/Library/ConfigurationProfiles/CloudConfigurationDetails.plist"
+
+# ---- Whitelist strict cho CloudConfigurationDetails.plist ----
+# Chỉ giữ đúng các key này, xoá tất cả key khác.
+KEEP_CC = {
+    "AutoAdvanceSetup": True,
+    "AwaitDeviceConfigured": False,
+    "CloudConfigurationUIComplete": True,
+    "ConfigurationWasApplied": True,
+    "IsCloudConfigurationMandatory": False,
+    "IsMandatory": False,
+    "IsMDMUnremovable": False,
+    "IsMultiUser": False,
+    "IsReturnToService": False,
+    "IsSupervised": False,
+    "PostSetupProfileWasInstalled": True,
+}
+UNREMOVABLE_KEY = "IsMDMUnremovable"
+CLOUD_KEY = "CloudConfiguration"
+
+# ---- Phase 3: file bên ngoài ----
+EXTERNAL_DIRS = [
+    "/private/var/mobile/Library/ConfigurationProfiles",
+    "/private/var/mobile/Library/Managed Preferences",
+    "/private/var/db/ConfigurationProfiles",
+    "/private/var/db/ConfigurationProfiles/Store",
+    "/private/var/db/MDM",
+    "/private/var/root/Library/ConfigurationProfiles",
+    "/private/var/root/Library/Managed Preferences",
+]
+STUB_SUFFIXES = (".stub",)
 
 _cm = _xpc = _sb = None
 
+# ---------------- sandbox ----------------
 def _load():
     global _cm, _xpc, _sb
-    if _cm is not None: return
+    if _cm is not None:
+        return
     _cm = ctypes.CDLL("/usr/lib/system/libsystem_containermanager.dylib")
     _xpc = ctypes.CDLL("/usr/lib/system/libxpc.dylib")
     _sb = ctypes.CDLL("/usr/lib/system/libsystem_sandbox.dylib")
-    _cm.container_query_create.restype = ctypes.c_void_p; _cm.container_query_create.argtypes = []
-    _cm.container_query_set_class.restype = None; _cm.container_query_set_class.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
-    _cm.container_query_set_group_identifiers.restype = None; _cm.container_query_set_group_identifiers.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    _cm.container_query_operation_set_part.restype = None; _cm.container_query_operation_set_part.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
-    _cm.container_query_operation_set_flags.restype = None; _cm.container_query_operation_set_flags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
-    _cm.container_query_get_single_result.restype = ctypes.c_void_p; _cm.container_query_get_single_result.argtypes = [ctypes.c_void_p]
-    _cm.container_query_free.restype = None; _cm.container_query_free.argtypes = [ctypes.c_void_p]
-    _cm.container_copy_sandbox_token.restype = ctypes.c_char_p; _cm.container_copy_sandbox_token.argtypes = [ctypes.c_void_p]
-    _xpc.xpc_string_create.restype = ctypes.c_void_p; _xpc.xpc_string_create.argtypes = [ctypes.c_char_p]
-    _sb.sandbox_extension_consume.restype = ctypes.c_int64; _sb.sandbox_extension_consume.argtypes = [ctypes.c_char_p]
-    _sb.sandbox_extension_release.restype = ctypes.c_int; _sb.sandbox_extension_release.argtypes = [ctypes.c_int64]
+    _cm.container_query_create.restype = ctypes.c_void_p
+    _cm.container_query_create.argtypes = []
+    _cm.container_query_set_class.restype = None
+    _cm.container_query_set_class.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    _cm.container_query_set_group_identifiers.restype = None
+    _cm.container_query_set_group_identifiers.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    _cm.container_query_operation_set_part.restype = None
+    _cm.container_query_operation_set_part.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    _cm.container_query_operation_set_flags.restype = None
+    _cm.container_query_operation_set_flags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    _cm.container_query_get_single_result.restype = ctypes.c_void_p
+    _cm.container_query_get_single_result.argtypes = [ctypes.c_void_p]
+    _cm.container_query_free.restype = None
+    _cm.container_query_free.argtypes = [ctypes.c_void_p]
+    _cm.container_copy_sandbox_token.restype = ctypes.c_char_p
+    _cm.container_copy_sandbox_token.argtypes = [ctypes.c_void_p]
+    _xpc.xpc_string_create.restype = ctypes.c_void_p
+    _xpc.xpc_string_create.argtypes = [ctypes.c_char_p]
+    _sb.sandbox_extension_consume.restype = ctypes.c_int64
+    _sb.sandbox_extension_consume.argtypes = [ctypes.c_char_p]
+    _sb.sandbox_extension_release.restype = ctypes.c_int
+    _sb.sandbox_extension_release.argtypes = [ctypes.c_int64]
 
 def _cleanup():
     try:
-        if os.path.islink(CACHES): os.unlink(CACHES)
-        elif os.path.isdir(CACHES): shutil.rmtree(CACHES)
-        elif os.path.exists(CACHES): os.unlink(CACHES)
+        if os.path.islink(CACHES):
+            os.unlink(CACHES)
+        elif os.path.isdir(CACHES):
+            shutil.rmtree(CACHES)
+        elif os.path.exists(CACHES):
+            os.unlink(CACHES)
         os.makedirs(CACHES, exist_ok=True)
-    except OSError: pass
+    except OSError:
+        pass
 
 def grant(path):
     _load()
     path = os.path.abspath(path)
-    if path.startswith("/var/"): path = "/private" + path
+    if path.startswith("/var/"):
+        path = "/private" + path
+    if not os.path.isdir(APPNAME):
+        return None
     for _name, fl in FLAGS:
         try:
-            _cleanup(); os.symlink(path, CACHES)
-        except OSError: continue
+            _cleanup()
+            os.symlink(path, CACHES)
+        except OSError:
+            continue
         q = _cm.container_query_create()
         if q:
             ident = _xpc.xpc_string_create(GROUP_ID.encode())
@@ -56,144 +124,534 @@ def grant(path):
             if tok:
                 h = _sb.sandbox_extension_consume(tok)
                 _cleanup()
-                if h >= 0: return h
+                if h >= 0:
+                    return h
         _cleanup()
     return None
 
 def release(h):
-    if h and h >= 0: _sb.sandbox_extension_release(h)
+    if h and h >= 0:
+        _sb.sandbox_extension_release(h)
 
-def ls(path):
+def read_bytes(path):
+    parent = os.path.dirname(os.path.abspath(path))
+    h = grant(parent)
+    if h is None:
+        raise PermissionError(f"cannot grant sandbox for {parent}")
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    finally:
+        release(h)
+
+def atomic_write_bytes(path, data):
+    parent = os.path.dirname(os.path.abspath(path))
+    h = grant(parent)
+    if h is None:
+        raise PermissionError(f"cannot grant sandbox for {parent}")
+    base = os.path.basename(path)
+    tmp = os.path.join(parent, f".{base}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            try:
+                f.flush()
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+        return len(data)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        release(h)
+
+def write_bytes(path, data):
+    return atomic_write_bytes(path, data)
+
+def path_exists(path):
+    parent = os.path.dirname(os.path.abspath(path))
+    h = grant(parent)
+    if h is None:
+        return False
+    try:
+        return os.path.exists(path)
+    finally:
+        release(h)
+
+def list_dir(path):
     h = grant(path)
-    if h is None: raise PermissionError(f"cannot grant {path}")
+    if h is None:
+        raise PermissionError(f"cannot grant sandbox for {path}")
     try:
         out = []
         for name in sorted(os.listdir(path)):
-            fp = os.path.join(path, name); st = os.lstat(fp)
-            kind = "d" if stat.S_ISDIR(st.st_mode) else ("l" if stat.S_ISLNK(st.st_mode) else "-")
-            out.append((name, kind, st.st_uid, st.st_size))
-        return out
-    finally: release(h)
-
-def read(path, max_bytes=1024*1024):
-    parent = os.path.dirname(os.path.abspath(path))
-    h = grant(parent)
-    if h is None: raise PermissionError(f"cannot grant {parent}")
-    try:
-        with open(path, "rb") as f: return f.read(max_bytes)
-    finally: release(h)
-
-def write(path, data):
-    if isinstance(data, str): data = data.encode()
-    parent = os.path.dirname(os.path.abspath(path))
-    h = grant(parent)
-    if h is None: raise PermissionError(f"cannot grant {parent}")
-    try:
-        with open(path, "wb") as f: f.write(data)
-        return len(data)
-    finally: release(h)
-
-def hexdump(data, offset=0):
-    for i in range(0, len(data), 16):
-        row = data[i:i+16]
-        hp = " ".join(f"{b:02x}" for b in row)
-        asc = "".join(chr(b) if 32 <= b < 127 else "." for b in row)
-        print(f"{offset+i:08x}  {hp:<48}  {asc}")
-
-def load_task(src):
-    if src.startswith("http://") or src.startswith("https://"):
-        print(f"[*] tải task: {src}", flush=True)
-        with urllib.request.urlopen(src, timeout=15) as r: text = r.read().decode("utf-8", "replace")
-    elif os.path.isfile(src):
-        print(f"[*] đọc file: {src}", flush=True)
-        with open(src, "r", encoding="utf-8", errors="replace") as f: text = f.read()
-    else:
-        text = src
-    text = text.strip()
-    if text.startswith("{"): return json.loads(text), "json"
-    return text, "text"
-
-def execute_op(op):
-    kind = op.get("op", "")
-    try:
-        if kind == "ls":
-            for name, k, uid, size in ls(op["path"]):
-                print(f"  {k} uid={uid} size={size:>8} {name}")
-        elif kind == "cat":
-            d = read(op["path"])
-            try: print(d.decode("utf-8"))
-            except UnicodeDecodeError: print(f"[binary {len(d)}b]")
-        elif kind == "read":
-            d = read(op["path"]); print(f"  read {len(d)} bytes")
-            if "save" in op:
-                sp = os.path.expanduser(op["save"])
-                os.makedirs(os.path.dirname(sp) or ".", exist_ok=True)
-                with open(sp, "wb") as f: f.write(d)
-                print(f"  saved: {sp}")
-        elif kind == "hex":
-            d = read(op["path"]); off = int(op.get("offset", 0)); ln = int(op.get("length", 256))
-            hexdump(d[off:off+ln], off)
-        elif kind == "stat":
-            st = os.lstat(op["path"])
-            print(f"  uid={st.st_uid} size={st.st_size} mode={oct(st.st_mode & 0o7777)}")
-        elif kind == "write":
-            data = base64.b64decode(op["data_b64"]) if "data_b64" in op else op.get("data", "").encode()
-            n = write(op["path"], data); print(f"  wrote {n} bytes")
-        elif kind == "write_b64":
-            n = write(op["path"], base64.b64decode(op["data_b64"])); print(f"  wrote {n} bytes")
-        elif kind == "rm":
-            p = op["path"]; parent = os.path.dirname(os.path.abspath(p))
-            h = grant(parent)
-            if h is None: raise PermissionError(f"cannot grant {parent}")
+            fp = os.path.join(path, name)
             try:
-                if os.path.isdir(p): shutil.rmtree(p)
-                else: os.unlink(p)
-                print(f"  removed {p}")
-            finally: release(h)
-        else: print(f"  unknown op: {kind}")
-    except Exception as e: print(f"  ERROR: {e}")
+                st = os.lstat(fp)
+                if os.path.isdir(fp) and not os.path.islink(fp):
+                    kind = "d"
+                elif os.path.islink(fp):
+                    kind = "l"
+                else:
+                    kind = "-"
+                out.append((name, kind, st.st_size))
+            except OSError:
+                out.append((name, "?", 0))
+        return out
+    finally:
+        release(h)
 
-def run_task(src, dry_run=False):
-    task, fmt = load_task(src)
-    print(f"[*] format={fmt} dry-run={dry_run}", flush=True)
-    if fmt == "json":
-        ops = task.get("ops", [])
-        print(f"[*] name={task.get('name', '(unnamed)')} — {len(ops)} ops", flush=True)
-        for i, op in enumerate(ops):
-            print(f"\n[{i+1}/{len(ops)}] {op.get('op')}", flush=True)
-            if dry_run: print(f"  {op}"); continue
-            execute_op(op)
+def remove_file(path):
+    parent = os.path.dirname(os.path.abspath(path))
+    h = grant(parent)
+    if h is None:
+        raise PermissionError(f"cannot grant sandbox for {parent}")
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+    finally:
+        release(h)
+
+# ---------------- plist helpers ----------------
+def detect_fmt(raw):
+    return plistlib.FMT_BINARY if raw.startswith(b"bplist00") else plistlib.FMT_XML
+
+def collect_key(obj, key, path="", out=None):
+    if out is None:
+        out = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            p = f"{path}.{k}" if path else k
+            if k == key:
+                out.append((p, v))
+            collect_key(v, key, p, out)
+    elif isinstance(obj, list):
+        for i, it in enumerate(obj):
+            collect_key(it, key, f"{path}[{i}]", out)
+    return out
+
+def force_false(obj, key, changed):
+    if isinstance(obj, dict):
+        if key in obj and obj[key] is not False:
+            obj[key] = False
+            changed.add(key)
+        for v in obj.values():
+            force_false(v, key, changed)
+    elif isinstance(obj, list):
+        for it in obj:
+            force_false(it, key, changed)
+    return obj
+
+def find_target_dicts(root):
+    """Tìm dict cần whitelist strict:
+       - nếu có CloudConfiguration là dict chứa key → ưu tiên nó
+       - nếu root trực tiếp chứa key → nhận root
+    """
+    targets = []
+    if not isinstance(root, dict):
+        return targets
+    cc = root.get(CLOUD_KEY)
+    if isinstance(cc, dict) and any(k in cc for k in KEEP_CC):
+        targets.append((cc, f".{CLOUD_KEY}"))
+    if any(k in root for k in KEEP_CC):
+        targets.append((root, "(root)"))
+    return targets
+
+def whitelist_dict(d, keep_map):
+    """Xoá hết key không nằm trong keep_map; đặt giá trị đúng cho các key keep_map."""
+    removed = []
+    added = []
+    changed = []
+    for k in list(d.keys()):
+        if k not in keep_map:
+            removed.append(k)
+            del d[k]
+    for k, v in keep_map.items():
+        if k not in d:
+            d[k] = v
+            added.append(k)
+        elif d[k] != v:
+            changed.append((k, d[k], v))
+            d[k] = v
+    return removed, added, changed
+
+def verify_unremovable(root):
+    positions = collect_key(root, UNREMOVABLE_KEY)
+    bad = [(p, v) for p, v in positions if v is not False]
+    cc = root.get(CLOUD_KEY)
+    cc_present = isinstance(cc, dict)
+    cc_val = cc.get(UNREMOVABLE_KEY) if cc_present else None
+    reasons = []
+    if bad:
+        reasons.append(f"{len(bad)} vị trí {UNREMOVABLE_KEY} != False")
+    if cc_present and cc_val is not False:
+        reasons.append(f"{CLOUD_KEY}.{UNREMOVABLE_KEY} != False (={cc_val!r})")
+    if not positions and not cc_present:
+        reasons.append(f"không tìm thấy {UNREMOVABLE_KEY} hay {CLOUD_KEY}")
+    return (not reasons), {
+        "positions": positions, "bad": bad,
+        "cc_present": cc_present, "cc_value": cc_val, "reasons": reasons,
+    }
+
+def verify_whitelist(root):
+    """Verify rằng target dict chỉ còn đúng KEEP_CC với giá trị đúng."""
+    reasons = []
+    targets = find_target_dicts(root)
+    if not targets:
+        return False, {"reasons": ["không tìm thấy dict target"], "targets": []}
+    reports = []
+    for d, label in targets:
+        extra = [k for k in d.keys() if k not in KEEP_CC]
+        missing = [k for k in KEEP_CC if k not in d]
+        wrong = [(k, d[k], KEEP_CC[k]) for k in KEEP_CC if k in d and d[k] != KEEP_CC[k]]
+        if extra:
+            reasons.append(f"{label}: còn key lạ {extra}")
+        if missing:
+            reasons.append(f"{label}: thiếu key {missing}")
+        if wrong:
+            reasons.append(f"{label}: sai giá trị {wrong}")
+        reports.append({
+            "label": label, "keys": list(d.keys()),
+            "extra": extra, "missing": missing, "wrong": wrong,
+        })
+    return (not reasons), {"reasons": reasons, "targets": reports}
+
+# ---------------- phases ----------------
+def phase1_set_unremovable(path, raw, root, dry_run=False):
+    print("\n" + "=" * 60)
+    print("[PHASE 1] Đặt IsMDMUnremovable = False và LƯU NGAY")
+    print("=" * 60)
+    before = collect_key(root, UNREMOVABLE_KEY)
+    print(f"[*] {UNREMOVABLE_KEY} trước: {len(before)} vị trí")
+    for p, v in before:
+        print(f"      {p} = {v!r}")
+
+    changed = set()
+    force_false(root, UNREMOVABLE_KEY, changed)
+    cc = root.get(CLOUD_KEY)
+    cc_created = False
+    if isinstance(cc, dict):
+        if cc.get(UNREMOVABLE_KEY) is not False:
+            cc[UNREMOVABLE_KEY] = False
+            changed.add(f"{CLOUD_KEY}.{UNREMOVABLE_KEY}")
     else:
-        lines = [l.strip() for l in task.splitlines() if l.strip() and not l.startswith("#")]
-        print(f"[*] {len(lines)} dòng", flush=True)
-        for i, line in enumerate(lines):
-            print(f"\n[{i+1}/{len(lines)}] {line}", flush=True)
-            if dry_run: continue
-            parts = line.split(None, 2)
-            op = {"op": parts[0]}
-            if len(parts) > 1: op["path"] = parts[1]
-            if len(parts) > 2: op["data"] = parts[2]
-            execute_op(op)
+        root[CLOUD_KEY] = {UNREMOVABLE_KEY: False}
+        cc_created = True
+        changed.add(f"created {CLOUD_KEY}")
+
+    if not changed:
+        print("[*] Phase 1: không có gì thay đổi (đã đúng sẵn).")
+    wrote = 0
+    root_after = root
+    raw_after = raw
+    if changed and not dry_run:
+        out = plistlib.dumps(root, fmt=detect_fmt(raw))
+        wrote = write_bytes(path, out)
+        print(f"[+] Đã LƯU Phase 1: {wrote} bytes → {path}")
+        raw_after = read_bytes(path)
+        root_after = plistlib.loads(raw_after)
+        print(f"[+] Đọc lại: {len(raw_after)} bytes, parse OK")
+    elif changed and dry_run:
+        out = plistlib.dumps(root, fmt=detect_fmt(raw))
+        print(f"[DRY-RUN] Phase 1 sẽ ghi {len(out)} bytes")
+
+    ok_un, info_un = verify_unremovable(root_after)
+    print(f"[*] {UNREMOVABLE_KEY} sau: {len(info_un['positions'])} vị trí")
+    for p, v in info_un["positions"]:
+        print(f"      {p} = {v!r}")
+    if ok_un:
+        print("[PHASE 1 SUCCESS] IsMDMUnremovable=False verify PASS.")
+        st = "SUCCESS"
+    else:
+        print(f"[PHASE 1 FAILED] {info_un['reasons']}")
+        st = "FAILED"
+    return {
+        "status": st, "changed": sorted(changed), "wrote": wrote,
+        "cc_created": cc_created, "verify": info_un,
+        "root_after": root_after, "raw_after": raw_after,
+    }
+
+def phase2_whitelist(path, root, raw_current, dry_run=False):
+    print("\n" + "=" * 60)
+    print("[PHASE 2] WHITELIST STRICT CloudConfigurationDetails.plist")
+    print("=" * 60)
+    print("[*] Key được giữ + giá trị cố định:")
+    for k, v in KEEP_CC.items():
+        print(f"      {k} = {v!r}")
+
+    targets = find_target_dicts(root)
+    if not targets:
+        print("[!] Không tìm thấy dict target (không có key nào trong KEEP_CC).")
+        print("    Có thể file này không phải CloudConfigurationDetails.plist đúng.")
+        return {"status": "FAILED", "reason": "no_target", "verify": None}
+
+    print(f"\n[*] Tìm thấy {len(targets)} dict target:")
+    total_removed = {}
+    total_added = {}
+    total_changed = {}
+    for d, label in targets:
+        print(f"\n  --- {label} ({len(d)} key hiện có) ---")
+        print(f"      key hiện có: {list(d.keys())}")
+        removed, added, changed = whitelist_dict(d, KEEP_CC)
+        total_removed[label] = removed
+        total_added[label] = added
+        total_changed[label] = changed
+        print(f"      [x] xóa {len(removed)} key không nằm trong whitelist:")
+        for k in removed[:30]:
+            print(f"            - {k}")
+        if len(removed) > 30:
+            print(f"            ... và {len(removed) - 30} key khác")
+        if added:
+            print(f"      [+] tạo key thiếu: {added}")
+        if changed:
+            print(f"      [~] sửa giá trị: ")
+            for k, old, new in changed:
+                print(f"            {k}: {old!r} → {new!r}")
+
+    wrote = 0
+    root_after = root
+    if not dry_run:
+        out = plistlib.dumps(root, fmt=detect_fmt(raw_current))
+        wrote = write_bytes(path, out)
+        print(f"\n[+] Đã LƯU Phase 2: {wrote} bytes → {path}")
+        raw2 = read_bytes(path)
+        root_after = plistlib.loads(raw2)
+        print(f"[+] Đọc lại verify: {len(raw2)} bytes")
+    else:
+        print("\n[DRY-RUN] Phase 2 không ghi")
+
+    ok_wl, info_wl = verify_whitelist(root_after)
+    ok_un, info_un = verify_unremovable(root_after)
+    print(f"\n[*] Verify whitelist: {'PASS' if ok_wl else 'FAIL'}")
+    for r in info_wl["reasons"]:
+        print(f"      ! {r}")
+    for t in info_wl["targets"]:
+        print(f"      {t['label']}: keys={t['keys']}")
+    print(f"[*] Verify IsMDMUnremovable: {'PASS' if ok_un else 'FAIL'} "
+          f"value={info_un['cc_value']!r}")
+
+    if ok_wl and ok_un:
+        print(f"\n[SUCCESS] Phase 2 PASS: {path}")
+        st = "SUCCESS"
+    else:
+        print(f"\n[PARTIAL] Phase 2 đã ghi nhưng verify chưa PASS: {path}")
+        st = "PARTIAL"
+    return {
+        "status": st, "wrote": wrote,
+        "removed_by_target": total_removed,
+        "added_by_target": total_added,
+        "changed_by_target": total_changed,
+        "verify_whitelist": info_wl,
+        "verify_unremovable": info_un,
+    }
+
+def phase3_external(dry_run=False, clean=False):
+    print("\n" + "=" * 60)
+    print("[PHASE 3] FILE BÊN NGOÀI")
+    print("=" * 60)
+    if not clean:
+        print("[*] Chế độ LIỆT KÊ (chưa xoá gì). Thêm --clean-external để xoá.")
+    else:
+        print("[*] Chế độ CLEAN — sẽ xoá file .stub và file dưới Store/ (không phải CloudConfigurationDetails.plist).")
+    if dry_run:
+        print("[*] DRY-RUN: không ghi/xoá gì.")
+
+    summary = {"listed": {}, "deleted": [], "errors": []}
+    stub_targets = []
+    store_candidates = []
+
+    for base in EXTERNAL_DIRS:
+        print(f"\n=== {base} ===")
+        if not path_exists(base):
+            print("  [!] không tồn tại hoặc không grant được")
+            summary["listed"][base] = None
+            continue
+        try:
+            items = list_dir(base)
+        except Exception as e:
+            print(f"  [!] lỗi list: {e}")
+            summary["listed"][base] = None
+            summary["errors"].append(f"{base}: {e}")
+            continue
+        summary["listed"][base] = items
+        if not items:
+            print("  (rỗng)")
+        for name, kind, size in items:
+            print(f"  {kind} {size:>9} {name}")
+            full = os.path.join(base, name)
+            if kind == "-" and any(name.endswith(s) for s in STUB_SUFFIXES):
+                stub_targets.append(full)
+            if base.endswith("/Store") and kind == "-" and name != "CloudConfigurationDetails.plist":
+                store_candidates.append(full)
+
+    print("\n--- ỨNG VIÊN XOÁ ---")
+    print("  [.stub file]:")
+    for p in stub_targets:
+        print(f"    - {p}")
+    if not stub_targets:
+        print("    (không có)")
+    print("  [.plist trong Store/]:")
+    for p in store_candidates:
+        print(f"    - {p}")
+    if not store_candidates:
+        print("    (không có)")
+
+    if not clean:
+        print("\n[*] Chưa xoá gì. Chạy lại với --clean-external để xoá.")
+        return summary
+
+    for p in stub_targets + store_candidates:
+        if dry_run:
+            print(f"  [DRY-RUN] sẽ xoá: {p}")
+            continue
+        try:
+            remove_file(p)
+            print(f"  [+] đã xoá: {p}")
+            summary["deleted"].append(p)
+        except Exception as e:
+            print(f"  [!] lỗi xoá {p}: {e}")
+            summary["errors"].append(f"{p}: {e}")
+    return summary
+
+# ---------------- runner ----------------
+def process(path, dry_run=False, verify_only=False,
+            phase1_only=False, phase2_only=False, plan_only=False,
+            skip_external=False, clean_external=False):
+    print(f"\n{'#' * 60}")
+    print(f"[*] FILE: {path}")
+    print(f"{'#' * 60}")
+
+    if not path_exists(path):
+        print(f"[!] Không tồn tại/không truy cập: {path}")
+        return {"status": "FAILED", "reason": "not_found"}
+
+    try:
+        raw = read_bytes(path)
+        root = plistlib.loads(raw)
+    except Exception as e:
+        print(f"[!] Lỗi đọc/parse: {e}")
+        return {"status": "FAILED", "reason": f"read_parse: {e}"}
+
+    print(f"[+] Đọc {len(raw)} bytes, parse OK "
+          f"({'binary' if raw.startswith(b'bplist00') else 'xml'})")
+    if not isinstance(root, dict):
+        print("[!] Root không phải dict — dừng.")
+        return {"status": "FAILED", "reason": "root_not_dict"}
+
+    if verify_only:
+        ok_un, info_un = verify_unremovable(root)
+        ok_wl, info_wl = verify_whitelist(root)
+        print(f"[*] verify-only:")
+        print(f"    IsMDMUnremovable: {'PASS' if ok_un else 'FAIL'} "
+              f"value={info_un['cc_value']!r}")
+        print(f"    Whitelist: {'PASS' if ok_wl else 'FAIL'}")
+        for r in info_wl["reasons"]:
+            print(f"      ! {r}")
+        return {
+            "status": "SUCCESS" if (ok_un and ok_wl) else "PARTIAL",
+            "verify_unremovable": info_un, "verify_whitelist": info_wl,
+            "verify_only": True,
+        }
+
+    if plan_only:
+        targets = find_target_dicts(root)
+        print(f"[PLAN] target dicts: {[label for _, label in targets]}")
+        for d, label in targets:
+            keys = list(d.keys())
+            extra = [k for k in keys if k not in KEEP_CC]
+            print(f"  {label}: {len(keys)} key hiện có, "
+                  f"{len(extra)} sẽ bị xoá, "
+                  f"{len([k for k in KEEP_CC if k not in d])} key sẽ tạo thêm")
+            print(f"  sẽ xoá: {extra[:30]}")
+            if len(extra) > 30:
+                print(f"  ... và {len(extra) - 30} key khác")
+        if not skip_external:
+            phase3_external(dry_run=True, clean=False)
+        return {"status": "SUCCESS", "plan_only": True}
+
+    p1 = None
+    if not phase2_only:
+        p1 = phase1_set_unremovable(path, raw, root, dry_run=dry_run)
+        if p1["status"] != "SUCCESS":
+            print("[*] Phase 1 chưa đạt — dừng.")
+            return {"status": "FAILED", "phase1": p1, "reason": "phase1_failed"}
+        root = p1["root_after"]
+        raw = p1["raw_after"]
+
+    if phase1_only:
+        print("\n[*] --phase1-only: dừng sau Phase 1.")
+        return {"status": "SUCCESS", "phase1": p1, "phase1_only": True}
+
+    p2 = phase2_whitelist(path, root, raw, dry_run=dry_run)
+    if p2["status"] == "FAILED":
+        return {"status": "FAILED", "phase1": p1, "phase2": p2, "reason": "phase2_failed"}
+
+    p3 = None
+    if not skip_external:
+        p3 = phase3_external(dry_run=dry_run, clean=clean_external)
+
+    status = "SUCCESS" if p2["status"] == "SUCCESS" else "PARTIAL"
+    return {"status": status, "phase1": p1, "phase2": p2, "phase3": p3}
 
 def main():
-    ap = argparse.ArgumentParser(prog="wqrun.py")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    a = sub.add_parser("ls"); a.add_argument("path")
-    a = sub.add_parser("cat"); a.add_argument("path")
-    a = sub.add_parser("write"); a.add_argument("path"); a.add_argument("content")
-    a = sub.add_parser("run"); a.add_argument("src"); a.add_argument("--dry-run", action="store_true")
+    ap = argparse.ArgumentParser(prog="mdm_fix.py")
+    ap.add_argument("--path", action="append", default=[],
+                    help=f"đường dẫn plist (mặc định {DEFAULT_PLIST})")
+    ap.add_argument("--dry-run", action="store_true", help="không ghi/xoá gì")
+    ap.add_argument("--verify-only", action="store_true", help="chỉ đọc + verify")
+    ap.add_argument("--plan-only", action="store_true", help="chỉ in kế hoạch")
+    ap.add_argument("--phase1-only", action="store_true", help="chỉ Phase 1")
+    ap.add_argument("--phase2-only", action="store_true", help="chỉ Phase 2 (bỏ Phase 1)")
+    ap.add_argument("--skip-external", action="store_true",
+                    help="bỏ qua Phase 3 (file bên ngoài)")
+    ap.add_argument("--clean-external", action="store_true",
+                    help="Phase 3: thực sự xoá .stub + file Store/")
     args = ap.parse_args()
-    if args.cmd == "ls":
-        for name, kind, uid, size in ls(args.path):
-            print(f"  {kind} uid={uid} size={size:>8} {name}")
-    elif args.cmd == "cat":
-        d = read(args.path)
-        try: print(d.decode("utf-8"))
-        except UnicodeDecodeError: print(f"[binary {len(d)}b]")
-    elif args.cmd == "write":
-        print(f"wrote {write(args.path, args.content)} bytes")
-    elif args.cmd == "run":
-        run_task(args.src, args.dry_run)
+
+    paths = args.path or [DEFAULT_PLIST]
+    if args.dry_run:
+        print("[*] DRY-RUN toàn bộ.")
+
+    results = []
+    for p in paths:
+        r = process(
+            p,
+            dry_run=args.dry_run,
+            verify_only=args.verify_only,
+            phase1_only=args.phase1_only,
+            phase2_only=args.phase2_only,
+            plan_only=args.plan_only,
+            skip_external=args.skip_external,
+            clean_external=args.clean_external,
+        )
+        results.append((p, r))
+
+    print("\n" + "=" * 60)
+    print("TỔNG KẾT")
+    print("=" * 60)
+    ok = partial = fail = 0
+    for p, r in results:
+        st = r.get("status")
+        if st == "SUCCESS": ok += 1
+        elif st == "PARTIAL": partial += 1
+        else: fail += 1
+        print(f"  [{st}] {p} — {r.get('reason', '')}")
+    print(f"\n  SUCCESS={ok}  PARTIAL={partial}  FAILED={fail}")
+    if fail == 0 and partial == 0:
+        print("\n[SUCCESS] Hoàn tất.")
+        sys.exit(0)
+    elif fail == 0:
+        print("\n[PARTIAL] Có phần chưa đạt — xem chi tiết.")
+        sys.exit(1)
+    else:
+        print("\n[FAILED] Có lỗi — xem chi tiết.")
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()
