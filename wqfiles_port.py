@@ -11,6 +11,7 @@ Thứ tự:
   PHASE 3: file bên ngoài (stub, managed prefs, db)
            mặc định chỉ LIỆT KÊ; --clean-external mới xoá
 
+Tự dò AppGroup path theo GROUP_ID (không hardcode UUID).
 ACTION: luôn in các thay đổi thực tế.
 TRACE:  --trace in chi tiết grant/read/write/list.
 
@@ -20,8 +21,9 @@ Không backup. Chỉ dùng trên thiết bị bạn sở hữu hợp pháp.
 import os, sys, ctypes, shutil, plistlib, argparse
 
 GROUP_ID = "group.AsheKube.a-Shell"
-APPNAME = "/private/var/mobile/Containers/Shared/AppGroup/92AF9389-16DE-4834-9D32-9B32AB0F8639"
-CACHES = f"{APPNAME}/Library/Caches"
+APPNAME_FALLBACK = "/private/var/mobile/Containers/Shared/AppGroup/92AF9389-16DE-4834-9D32-9B32AB0F8639"
+_APPNAME = None
+CACHES = None
 FLAGS = [("std", 0x0000008000000000), ("legacy", 0x0000008100000000)]
 
 DEFAULT_PLIST = "/private/var/mobile/Library/ConfigurationProfiles/CloudConfigurationDetails.plist"
@@ -87,6 +89,9 @@ def _load():
     _cm.container_query_free.argtypes = [ctypes.c_void_p]
     _cm.container_copy_sandbox_token.restype = ctypes.c_char_p
     _cm.container_copy_sandbox_token.argtypes = [ctypes.c_void_p]
+    if hasattr(_cm, "container_copy_path"):
+        _cm.container_copy_path.restype = ctypes.c_char_p
+        _cm.container_copy_path.argtypes = [ctypes.c_void_p]
     _xpc.xpc_string_create.restype = ctypes.c_void_p
     _xpc.xpc_string_create.argtypes = [ctypes.c_char_p]
     _sb.sandbox_extension_consume.restype = ctypes.c_int64
@@ -94,7 +99,49 @@ def _load():
     _sb.sandbox_extension_release.restype = ctypes.c_int
     _sb.sandbox_extension_release.argtypes = [ctypes.c_int64]
 
+def resolve_appname():
+    global _APPNAME, CACHES
+    if _APPNAME is not None:
+        return _APPNAME
+    _load()
+    copy_path = getattr(_cm, "container_copy_path", None)
+    if copy_path is None:
+        trace("container_copy_path not available")
+        return None
+    for fl in (0x0000008000000000, 0x0000008100000000, 0):
+        q = _cm.container_query_create()
+        if not q:
+            continue
+        try:
+            ident = _xpc.xpc_string_create(GROUP_ID.encode())
+            _cm.container_query_set_class(q, 7)
+            _cm.container_query_set_group_identifiers(q, ident)
+            _cm.container_query_operation_set_part(q, 3)
+            _cm.container_query_operation_set_flags(q, fl)
+            r = _cm.container_query_get_single_result(q)
+            if r:
+                p = copy_path(r)
+                if p:
+                    path = p.decode()
+                    if path.startswith("/var/"):
+                        path = "/private" + path
+                    _APPNAME = path
+                    CACHES = f"{_APPNAME}/Library/Caches"
+                    trace(f"resolved AppGroup path: {_APPNAME} (fl=0x{fl:x})")
+                    return _APPNAME
+        finally:
+            _cm.container_query_free(q)
+    if os.path.isdir(APPNAME_FALLBACK):
+        _APPNAME = APPNAME_FALLBACK
+        CACHES = f"{_APPNAME}/Library/Caches"
+        trace(f"fallback AppGroup path: {_APPNAME}")
+        return _APPNAME
+    trace("cannot resolve AppGroup")
+    return None
+
 def _cleanup():
+    if not CACHES:
+        return
     try:
         if os.path.islink(CACHES):
             os.unlink(CACHES)
@@ -108,12 +155,15 @@ def _cleanup():
 
 def grant(path):
     trace(f"grant start: {path}")
+    if resolve_appname() is None:
+        trace("grant: no AppGroup")
+        return None
     _load()
     path = os.path.abspath(path)
     if path.startswith("/var/"):
         path = "/private" + path
-    if not os.path.isdir(APPNAME):
-        trace(f"APPNAME not dir: {APPNAME}")
+    if not os.path.isdir(_APPNAME):
+        trace(f"AppGroup path not dir: {_APPNAME}")
         return None
     for _name, fl in FLAGS:
         try:
