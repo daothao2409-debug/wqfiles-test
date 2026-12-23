@@ -149,7 +149,8 @@ def _cleanup():
             shutil.rmtree(CACHES)
         elif os.path.exists(CACHES):
             os.unlink(CACHES)
-        os.makedirs(CACHES, exist_ok=True)
+        # Tạo parent 'Library' để symlink 'Caches' có chỗ đặt; KHÔNG tạo Caches thành dir.
+        os.makedirs(os.path.dirname(CACHES), exist_ok=True)
     except OSError:
         pass
 
