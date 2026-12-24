@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# wqfiles_port.py (v2 full)
-# Quét + test ghi/xóa + xóa target (stub/MCM/ProfileTruth/HoldingTank/...) + respawn check
+# wqfiles_port.py (v3)
+# Sửa _cleanup, grant (verify thêm quyền ghi), delete_path (grant đúng cấp), in chẩn đoán quyền.
 import os, sys, ctypes, shutil, stat, plistlib, argparse, time
 
 GROUP_ID = "group.AsheKube.a-Shell"
@@ -22,13 +22,16 @@ TARGET_EXACT = {
     "payloadmanifest.plist",
     "payloaddependency.plist",
     "profiletruth.plist",
+    "clienttruth.plist",
     "mcmeta.plist",
     "usersettings.plist",
     "namespacedusersettings.plist",
+    "appaccessibilityparameters.plist",
 }
 TARGET_PREFIX = (
     "holdingtankmanifest",
     "namespacedusersettings",
+    "appaccessibilityparameters",
 )
 KEEP_CLOUD = "cloudconfigurationdetails.plist"
 
@@ -137,16 +140,47 @@ def resolve_appname():
 
 
 def _cleanup():
+    """Xóa symlink / file / thư mục tại CACHES trước khi tạo symlink mới."""
     if not CACHES:
         return
     try:
-        if os.path.islink(CACHES):
+        if os.path.islink(CACHES) or os.path.isfile(CACHES):
             os.unlink(CACHES)
+        elif os.path.isdir(CACHES):
+            shutil.rmtree(CACHES)
     except OSError:
         pass
 
 
-def grant(path):
+def _can_write_dir(path):
+    """Kiểm tra quyền ghi/xóa thực tế trên thư mục (DAC + sticky)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False, "stat_fail"
+    uid = os.getuid()
+    mode = st.st_mode
+    if not stat.S_ISDIR(mode):
+        return False, "not_dir"
+    if uid == 0:
+        return True, "root"
+    if st.st_uid == uid:
+        if mode & stat.S_IWUSR and mode & stat.S_IXUSR:
+            return True, "owner_wx"
+        return False, f"owner_mode={oct(mode & 0o7777)}"
+    # không phải owner
+    if mode & stat.S_IWGRP and (os.getgroups() and st.st_gid in os.getgroups()) and mode & stat.S_IXGRP:
+        if mode & stat.S_ISVTX:
+            return False, "sticky_group_block"
+        return True, "group_wx"
+    if mode & stat.S_IWOTH and mode & stat.S_IXOTH:
+        if mode & stat.S_ISVTX:
+            return False, "sticky_other_block"
+        return True, "other_wx"
+    return False, f"uid={st.st_uid} mode={oct(mode & 0o7777)}"
+
+
+def grant(path, need_write=False):
     if resolve_appname() is None:
         return None
     _load()
@@ -186,6 +220,12 @@ def grant(path):
             try:
                 fd = os.open(path, os.O_RDONLY)
                 os.close(fd)
+                if need_write:
+                    ok_w, why = _can_write_dir(path)
+                    if not ok_w:
+                        p(f"[!] grant DAC không đủ quyền ghi {path}: {why}")
+                        _sb.sandbox_extension_release(h)
+                        continue
                 return h
             except OSError:
                 _sb.sandbox_extension_release(h)
@@ -214,16 +254,24 @@ def is_target(name, include_cloud=False):
     return False
 
 
+def file_perm_str(path):
+    try:
+        st = os.lstat(path)
+        flags = getattr(st, "st_flags", 0)
+        return (f"uid={st.st_uid} gid={st.st_gid} mode={oct(st.st_mode & 0o7777)} "
+                f"flags={hex(flags)} size={st.st_size}")
+    except OSError as e:
+        return f"stat_err={e}"
+
+
 def scan_tree(path, depth, max_depth, files, stats):
     if depth > max_depth:
         return
-
     h = grant(path)
     if h is None:
         stats["errors"] += 1
         p(f"{'  '*depth}[!] grant fail: {path}")
         return
-
     subdirs = []
     try:
         try:
@@ -232,10 +280,10 @@ def scan_tree(path, depth, max_depth, files, stats):
             stats["errors"] += 1
             p(f"{'  '*depth}[!] listdir fail {path}: {e}")
             return
-
         stats["dirs"] += 1
         ind = "  " * depth
-        p(f"{ind}[{depth}] {os.path.basename(path)}/  ({len(entries)} items)")
+        p(f"{ind}[{depth}] {os.path.basename(path)}/  ({len(entries)} items) "
+          f"[{file_perm_str(path)}]")
 
         for name in entries:
             fp = os.path.join(path, name)
@@ -243,45 +291,36 @@ def scan_tree(path, depth, max_depth, files, stats):
                 st = os.lstat(fp)
             except OSError as e:
                 stats["errors"] += 1
-                ext = os.path.splitext(name)[1].lower()
                 files.append({
-                    "path": fp, "name": name, "ext": ext,
-                    "size": -1, "uid": -1, "mode": "?",
-                    "is_dir": False, "lstat_error": str(e),
+                    "path": fp, "name": name, "ext": os.path.splitext(name)[1].lower(),
+                    "size": -1, "uid": -1, "mode": "?", "is_dir": False,
+                    "lstat_error": str(e),
                 })
                 p(f"{ind}  [LSTAT-FAIL] {name} ({e})")
                 continue
-
             mode = st.st_mode
             ext = os.path.splitext(name)[1].lower()
-
             if stat.S_ISLNK(mode):
                 target = ""
-                try:
-                    target = os.readlink(fp)
-                except OSError:
-                    pass
+                try: target = os.readlink(fp)
+                except OSError: pass
                 files.append({
                     "path": fp, "name": name, "ext": ext,
                     "size": st.st_size, "uid": st.st_uid,
-                    "mode": oct(mode & 0o7777),
-                    "is_dir": False, "is_link": True,
+                    "mode": oct(mode & 0o7777), "is_dir": False, "is_link": True,
                     "link_target": target,
                 })
                 p(f"{ind}  [LINK] {name} -> {target} (uid={st.st_uid})")
-
             elif stat.S_ISDIR(mode):
                 if "stub" in name.lower():
                     stats["stubs"] += 1
                     files.append({
                         "path": fp, "name": name, "ext": ".stub_dir",
                         "size": 0, "uid": st.st_uid,
-                        "mode": oct(mode & 0o7777),
-                        "is_dir": True,
+                        "mode": oct(mode & 0o7777), "is_dir": True,
                     })
                     p(f"{ind}  [DIR-STUB] {name}/  (uid={st.st_uid})")
                 subdirs.append(fp)
-
             elif stat.S_ISREG(mode):
                 stats["files"] += 1
                 if ext == ".stub" or "stub" in name.lower():
@@ -289,49 +328,91 @@ def scan_tree(path, depth, max_depth, files, stats):
                 files.append({
                     "path": fp, "name": name, "ext": ext,
                     "size": st.st_size, "uid": st.st_uid,
-                    "mode": oct(mode & 0o7777),
-                    "is_dir": False,
+                    "mode": oct(mode & 0o7777), "is_dir": False,
                 })
                 flag = " ← STUB!" if (ext == ".stub" or "stub" in name.lower()) else ""
-                p(f"{ind}  {name}  ({st.st_size} B, uid={st.st_uid}){flag}")
-
+                p(f"{ind}  {name}  ({st.st_size} B, uid={st.st_uid}, "
+                  f"mode={oct(mode & 0o7777)}){flag}")
             else:
                 files.append({
                     "path": fp, "name": name, "ext": ext,
                     "size": st.st_size, "uid": st.st_uid,
-                    "mode": oct(mode & 0o7777),
-                    "is_dir": False, "is_other": True,
+                    "mode": oct(mode & 0o7777), "is_dir": False, "is_other": True,
                 })
                 p(f"{ind}  [OTHER] {name} mode={oct(mode & 0o7777)}")
     finally:
         release(h)
-
-    # Đệ quy sau khi release để không đè symlink CACHES của grant cha
     for sd in subdirs:
         scan_tree(sd, depth + 1, max_depth, files, stats)
+
+
+def delete_single_file(path):
+    parent = os.path.dirname(path)
+    h = grant(parent, need_write=True)
+    if h is None:
+        return False, "no_grant_or_no_write"
+    try:
+        st = os.lstat(path)
+        flags = getattr(st, "st_flags", 0)
+        p(f"    [PERM] target {os.path.basename(path)}: uid={st.st_uid} "
+          f"mode={oct(st.st_mode & 0o7777)} flags={hex(flags)}")
+        if flags & 0x2:  # UF_IMMUTABLE = 0x2 (uchg)
+            return False, f"immutable_flag(uchg) flags={hex(flags)}"
+        os.unlink(path)
+        return True, "deleted"
+    except PermissionError as e:
+        return False, f"EPERM/EACCES errno={e.errno}"
+    except OSError as e:
+        return False, f"OSError errno={getattr(e,'errno','?')}: {e}"
+    finally:
+        release(h)
+
+
+def delete_dir_recursive(path):
+    # grant chính thư mục để list và xóa con
+    h = grant(path, need_write=True)
+    if h is None:
+        return False, "no_grant_dir"
+    subfiles, subdirs = [], []
+    try:
+        try:
+            for name in os.listdir(path):
+                fp = os.path.join(path, name)
+                if os.path.isdir(fp) and not os.path.islink(fp):
+                    subdirs.append(fp)
+                else:
+                    subfiles.append(fp)
+        except OSError as e:
+            return False, f"listdir err={e}"
+    finally:
+        release(h)
+    for fp in subfiles:
+        ok, reason = delete_single_file(fp)
+        if not ok:
+            return False, f"child {os.path.basename(fp)}: {reason}"
+    for sd in subdirs:
+        ok, reason = delete_dir_recursive(sd)
+        if not ok:
+            return False, f"subdir {os.path.basename(sd)}: {reason}"
+    parent = os.path.dirname(path)
+    h2 = grant(parent, need_write=True)
+    if h2 is None:
+        return False, "no_grant_parent"
+    try:
+        os.rmdir(path)
+        return True, "deleted_dir"
+    except OSError as e:
+        return False, f"rmdir errno={getattr(e,'errno','?')}: {e}"
+    finally:
+        release(h2)
 
 
 def delete_path(entry):
     path = entry["path"]
     is_dir = entry.get("is_dir", False) or os.path.isdir(path)
-    parent = os.path.dirname(path)
-    h = grant(parent)
-    if h is None:
-        return False, "no_grant"
-    try:
-        if not os.path.exists(path):
-            return True, "already_gone"
-        if is_dir and not os.path.islink(path):
-            shutil.rmtree(path)
-        else:
-            os.unlink(path)
-        return True, "deleted"
-    except PermissionError as e:
-        return False, f"EPERM errno={e.errno}"
-    except OSError as e:
-        return False, f"OSError: {e}"
-    finally:
-        release(h)
+    if is_dir and not os.path.islink(path):
+        return delete_dir_recursive(path)
+    return delete_single_file(path)
 
 
 def check_exists(path):
@@ -358,23 +439,19 @@ def test_write_delete(dirpath, filename):
     except OSError as e:
         results["write"] = f"ERR {e}"
         return results
-
     try:
         with open(tmp, "rb") as f:
             data = f.read()
         results["read_back"] = f"OK ({len(data)} B)"
     except OSError as e:
         results["read_back"] = f"ERR {e}"
-
     try:
         os.unlink(tmp)
         results["delete"] = "OK"
     except PermissionError as e:
         results["delete"] = f"DENIED errno={e.errno}"
-        try:
-            os.unlink(tmp)
-        except Exception:
-            pass
+        try: os.unlink(tmp)
+        except Exception: pass
     except OSError as e:
         results["delete"] = f"ERR {e}"
     return results
@@ -387,17 +464,14 @@ def test_modify_existing(path):
         return {"error": "no grant"}
     try:
         try:
-            with open(path, "rb") as f:
-                data = f.read()
+            with open(path, "rb") as f: data = f.read()
             results["read"] = f"OK {len(data)} B"
         except Exception as e:
             results["read"] = f"ERR {e}"
             return results
-
         tmp = path + f".wq_test_{os.getpid()}"
         try:
-            with open(tmp, "wb") as f:
-                f.write(data)
+            with open(tmp, "wb") as f: f.write(data)
             results["write_new_file"] = "OK"
             os.unlink(tmp)
             results["delete_new_file"] = "OK"
@@ -405,7 +479,6 @@ def test_modify_existing(path):
             results["write_new_file"] = f"DENIED errno={e.errno}"
         except OSError as e:
             results["write_new_file"] = f"ERR {e}"
-
         try:
             fd = os.open(path, os.O_RDWR)
             os.close(fd)
@@ -431,7 +504,7 @@ def main():
     ap.add_argument("--no-extra-roots", action="store_true")
     args = ap.parse_args()
 
-    p("=== wqfiles_port.py v2 (full) ===")
+    p("=== wqfiles_port.py v3 ===")
     p(f"uid={os.getuid()} pid={os.getpid()}")
     p(f"root: {ROOT}")
     p(f"AppGroup: {resolve_appname()}")
@@ -443,7 +516,6 @@ def main():
 
     files = []
     stats = {"dirs": 0, "files": 0, "stubs": 0, "errors": 0}
-
     for r in roots:
         p(f"{'='*70}")
         p(f"QUÉT CÂY: {r}")
@@ -457,24 +529,28 @@ def main():
     p(f"TẤT CẢ FILE ({len(files)})")
     p(f"{'='*70}")
     for f in sorted(files, key=lambda x: x["path"]):
-        kind = "DIR" if f.get("is_dir") else (
-            "LINK" if f.get("is_link") else f.get("ext", "?")
-        )
-        if f.get("lstat_error"):
-            kind = "LSTAT-ERR"
-        elif f.get("is_other"):
-            kind = "OTHER"
-        p(f"  {kind:10} {f.get('size', -1):>9} B  uid={f.get('uid', -1)}  {f['path']}")
+        kind = "DIR" if f.get("is_dir") else ("LINK" if f.get("is_link") else f.get("ext", "?"))
+        if f.get("lstat_error"): kind = "LSTAT-ERR"
+        elif f.get("is_other"): kind = "OTHER"
+        p(f"  {kind:10} {f.get('size', -1):>9} B  uid={f.get('uid', -1)}  "
+          f"mode={f.get('mode','?')}  {f['path']}")
 
     targets = [f for f in files if is_target(f["name"], args.include_cloud)]
     p(f"\n{'='*70}")
     p(f"TARGET SẼ XỬ LÝ ({len(targets)})")
     p(f"{'='*70}")
     for t in targets:
-        kind = "DIR" if t.get("is_dir") else (
-            "LINK" if t.get("is_link") else "FILE"
-        )
-        p(f"  [{kind}] {t['path']}")
+        parent = os.path.dirname(t["path"])
+        h = grant(parent)
+        pinfo = ""
+        if h is not None:
+            try:
+                pinfo = file_perm_str(parent)
+            finally:
+                release(h)
+        p(f"  [{'DIR' if t.get('is_dir') else 'FILE'}] {t['path']}")
+        p(f"        target: {file_perm_str(t['path'])}")
+        p(f"        parent: {pinfo}")
 
     if args.dry_run or not args.delete:
         p("\n[*] Chưa xóa (dùng --delete để xóa thật).")
@@ -484,9 +560,10 @@ def main():
         p(f"{'='*70}")
         deleted, failed = [], []
         for t in targets:
+            p(f"\n[*] Xóa: {t['path']}")
             ok, reason = delete_path(t)
             ex = check_exists(t["path"])
-            p(f"  [{'OK' if ok else 'FAIL'}] {t['path']} — {reason}, exists_after={ex}")
+            p(f"  [{'OK' if ok else 'FAIL'}] {reason}, exists_after={ex}")
             if ok and ex is False:
                 deleted.append(t)
             else:
@@ -535,7 +612,7 @@ def main():
                 test_dirs.append(d)
         for d in test_dirs:
             res = test_write_delete(d, "test")
-            p(f"\n  [{d}]")
+            p(f"\n  [{d}] {file_perm_str(d)}")
             for k, v in res.items():
                 p(f"    {k}: {v}")
 
