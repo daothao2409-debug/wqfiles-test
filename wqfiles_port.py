@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# mdm_clean_swiftstyle.py
-# Mô phỏng MDMCleanerManager (Swift) bằng Python trên a-Shell.
+# wqfiles_port.py — mô phỏng MDMCleanerManager (Swift) trên a-Shell
 import os, sys, ctypes, shutil, stat, plistlib, argparse
 
 GROUP_ID_DEFAULT = "group.AsheKube.a-Shell"
@@ -17,6 +16,7 @@ TRY_PATHS = [
     "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles",
 ]
 
+# Đúng danh sách Swift filesToDeleteSet (top-level only)
 FILES_TO_DELETE = {
     "ClientTruth.plist",
     "ProfileTruth.plist",
@@ -49,7 +49,7 @@ KEYS_TO_SET = {
     "AutoAdvanceSetup": True,
     "AllowPairing": True,
     "IsSupervised": False,
-    "IsMDMUnremovable": 0,          # Swift ghi số 0
+    "IsMDMUnremovable": 0,  # Swift ghi 0 (integer)
     "IsMandatory": False,
     "IsMultiUser": False,
     "IsReturnToService": False,
@@ -95,12 +95,15 @@ def _load():
     if hasattr(_cm, "container_copy_path"):
         _cm.container_copy_path.restype = ctypes.c_void_p
         _cm.container_copy_path.argtypes = [ctypes.c_void_p]
+
     _xpc.xpc_string_create.restype = ctypes.c_void_p
     _xpc.xpc_string_create.argtypes = [ctypes.c_char_p]
+
     _sb.sandbox_extension_consume.restype = ctypes.c_int64
     _sb.sandbox_extension_consume.argtypes = [ctypes.c_char_p]
     _sb.sandbox_extension_release.restype = ctypes.c_int
     _sb.sandbox_extension_release.argtypes = [ctypes.c_int64]
+
     _libc.free.restype = None
     _libc.free.argtypes = [ctypes.c_void_p]
 
@@ -186,6 +189,7 @@ def grant(path):
             os.symlink(path, _CACHES)
         except OSError:
             continue
+
         q = _cm.container_query_create()
         if not q:
             _cleanup()
@@ -228,7 +232,6 @@ def release(h):
 
 
 def grant_first_available():
-    """Giống Swift: thử lần lượt 3 path, trả (handle, base_path)."""
     for path in TRY_PATHS:
         h = grant(path)
         if h is not None:
@@ -236,8 +239,7 @@ def grant_first_available():
     return None, None
 
 
-def modify_plist(path):
-    """Mô phỏng modifyPlist(at:) của Swift."""
+def modify_plist(path, dry_run=False):
     parent = os.path.dirname(path)
     h = grant(parent)
     if h is None:
@@ -245,7 +247,7 @@ def modify_plist(path):
         return False
     try:
         if not os.path.exists(path):
-            p(f"[!] modify: không tồn tại {path}")
+            p(f"[=] modify: không tồn tại {path} (bỏ qua)")
             return False
         with open(path, "rb") as f:
             data = f.read()
@@ -258,28 +260,35 @@ def modify_plist(path):
             p(f"[!] plist không phải dict: {path}")
             return False
 
-        before_keys = sorted(plist.keys())
+        before = sorted(plist.keys())
+        removed = []
         for k in KEYS_TO_REMOVE:
+            if k in plist:
+                removed.append(k)
             plist.pop(k, None)
         for k, v in KEYS_TO_SET.items():
             plist[k] = v
 
         out = plistlib.dumps(plist, fmt=plistlib.FMT_BINARY)
+        p(f"[+] Sửa {os.path.basename(path)}: {len(data)} -> {len(out)} B")
+        p(f"    removed: {removed}")
+        p(f"    set    : {KEYS_TO_SET}")
+        p(f"    keys   : {sorted(plist.keys())}")
+
+        if dry_run:
+            p("    [DRY-RUN] chưa ghi")
+            return True
+
         tmp = path + f".tmp.{os.getpid()}"
         with open(tmp, "wb") as f:
             f.write(out)
             try:
-                f.flush(); os.fsync(f.fileno())
+                f.flush()
+                os.fsync(f.fileno())
             except OSError:
                 pass
         os.replace(tmp, path)
-
-        with open(path, "rb") as f:
-            check = plistlib.loads(f.read())
-        p(f"[+] Đã sửa: {path} ({len(data)} -> {len(out)} B)")
-        p(f"    removed: {[k for k in KEYS_TO_REMOVE if k in before_keys]}")
-        p(f"    set: {KEYS_TO_SET}")
-        p(f"    after keys: {sorted(check.keys())}")
+        p(f"    [WROTE] {path}")
         return True
     except Exception as e:
         p(f"[!] modify lỗi {path}: {e}")
@@ -288,8 +297,7 @@ def modify_plist(path):
         release(h)
 
 
-def remove_junk_and_stubs(mdm_url):
-    """Mô phỏng removeJunkAndStubs(at:) - chỉ top-level như Swift."""
+def remove_junk_and_stubs(mdm_url, dry_run=False):
     h = grant(mdm_url)
     if h is None:
         p(f"[!] không grant được {mdm_url}")
@@ -300,40 +308,52 @@ def remove_junk_and_stubs(mdm_url):
         except OSError as e:
             p(f"[!] listdir lỗi: {e}")
             return
+
+        deleted, kept = [], []
         for name in items:
             fp = os.path.join(mdm_url, name)
-            if (name in FILES_TO_DELETE
-                    or name.endswith(".stub")
-                    or name == "Payload"):
+            match = (name in FILES_TO_DELETE
+                     or name.endswith(".stub")
+                     or name == "Payload")
+            if match:
+                if dry_run:
+                    p(f"[-] (DRY) sẽ xóa: {name}")
+                    deleted.append(name)
+                    continue
                 try:
                     if os.path.isdir(fp) and not os.path.islink(fp):
                         shutil.rmtree(fp)
                     else:
                         os.unlink(fp)
                     p(f"[-] Đã xóa: {name}")
+                    deleted.append(name)
                 except OSError as e:
                     p(f"[!] xóa fail {name}: {e}")
             else:
+                kept.append(name)
                 p(f"[=] Giữ nguyên: {name}")
+
+        p(f"\nTổng kết xóa: deleted={len(deleted)}, kept={len(kept)}")
     finally:
         release(h)
 
 
 def main():
     global _GROUP_ID
-    ap = argparse.ArgumentParser(prog="mdm_clean_swiftstyle.py")
+    ap = argparse.ArgumentParser(prog="wqfiles_port.py")
     ap.add_argument("--group-id", default=GROUP_ID_DEFAULT,
                     help="App Group ID (mặc định group.AsheKube.a-Shell)")
     ap.add_argument("--dry-run", action="store_true",
-                    help="chỉ in kế hoạch, không sửa/xóa")
+                    help="chỉ xem kế hoạch/không ghi, không xóa")
     ap.add_argument("--apply", action="store_true",
-                    help="thực hiện sửa + xóa")
+                    help="thực hiện sửa và xóa thật")
     args = ap.parse_args()
     _GROUP_ID = args.group_id
 
-    p("=== mdm_clean_swiftstyle.py (mô phỏng MDMCleanerManager) ===")
+    p("=== wqfiles_port.py (Swift-style MDM cleaner) ===")
     p(f"group-id: {_GROUP_ID}")
     p(f"AppGroup: {resolve_appname()}")
+    p(f"base path: {BASE_MDM_PATH}")
 
     h, base = grant_first_available()
     if h is None or base is None:
@@ -342,26 +362,19 @@ def main():
     p(f"[+] Grant OK: {base}")
     release(h)
 
-    # Nếu grant được parent cao hơn, base thực tế để sửa file vẫn là BASE_MDM_PATH
-    # nhưng Swift vẫn dùng baseMDMPath cho các thao tác file.
-    if args.dry_run or not args.apply:
-        p("\n[DRY-RUN] Kế hoạch:")
-        p("  1. Sửa CloudConfigurationDetails.plist (xóa key MDM/Org, đặt AutoAdvanceSetup/AllowPairing/IsSupervised=False/IsMDMUnremovable=0/PostSetupProfileWasInstalled=False)")
-        p("  2. Sửa CloudConfigurationSetAsideDetails.plist (cùng logic)")
-        p("  3. Xóa top-level trong ConfigurationProfiles: ClientTruth/ProfileTruth/MCProfileEvents/MCSettingsEvents/AppAccessibilityParameters/PayloadManifest/PayloadDependency/SharedDeviceConfiguration/MDM/MDMEvents/*.stub/Payload")
-        p("  4. KHÔNG đụng UserSettings.plist, PublicInfo/MCMeta.plist, PublicInfo/NamespacedUserSettings.plist, phone/HoldingTankManifest.plist")
-        p("\nDùng --apply để chạy thật.")
-        return
+    dry = args.dry_run or not args.apply
 
-    p("\n[STEP 1] CloudConfigurationDetails.plist")
-    modify_plist(os.path.join(BASE_MDM_PATH, "CloudConfigurationDetails.plist"))
+    p(f"\n[STEP 1] CloudConfigurationDetails.plist {'(DRY)' if dry else ''}")
+    modify_plist(os.path.join(BASE_MDM_PATH, "CloudConfigurationDetails.plist"), dry_run=dry)
 
-    p("\n[STEP 2] CloudConfigurationSetAsideDetails.plist")
-    modify_plist(os.path.join(BASE_MDM_PATH, "CloudConfigurationSetAsideDetails.plist"))
+    p(f"\n[STEP 2] CloudConfigurationSetAsideDetails.plist {'(DRY)' if dry else ''}")
+    modify_plist(os.path.join(BASE_MDM_PATH, "CloudConfigurationSetAsideDetails.plist"), dry_run=dry)
 
-    p("\n[STEP 3] Xóa junk/stub/truth/manifest")
-    remove_junk_and_stubs(BASE_MDM_PATH)
+    p(f"\n[STEP 3] Xóa junk/stubs top-level {'(DRY)' if dry else ''}")
+    remove_junk_and_stubs(BASE_MDM_PATH, dry_run=dry)
 
+    if dry:
+        p("\n[*] Chưa ghi/xóa gì. Chạy lại với --apply để thực hiện.")
     p("\n=== done ===")
 
 
